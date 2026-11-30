@@ -224,7 +224,7 @@ pub fn run(encoder: &mut Encoder<'_>, timing: &mut Timing) -> ! {
             && now.wrapping_sub(last_sample) >= 2000
         {
             last_sample = now;
-            let raw = encoder.read_angle();
+            let raw = encoder.read_raw_angle();
             if matches!(STATE.load(Acquire), 2 | 9)
                 && usize::from(ROUND_COUNT.load(Acquire)) == captured
                 && RUN_ID.load(Acquire) == run
@@ -260,7 +260,7 @@ pub fn drag(encoder: &mut Encoder<'_>, timing: &mut Timing) -> ! {
             && n < trace.len()
         {
             last = now;
-            if let Ok(raw) = encoder.read_angle() {
+            if let Ok(raw) = encoder.read_raw_angle() {
                 trace[n] = (
                     now.wrapping_sub(start),
                     raw,

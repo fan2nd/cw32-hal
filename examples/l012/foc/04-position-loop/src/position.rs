@@ -54,7 +54,7 @@ impl PositionLoop {
         let us = now.wrapping_sub(self.last);
         self.last = now;
         let zero = self.calibration.mechanical_zero;
-        let sample = self.encoder.read_angle();
+        let sample = self.encoder.read_board_angle();
         let pot = adc_irq_result::<ADC2>(1);
         let bus = adc_irq_result::<ADC2>(0).map(bus_voltage_mv);
         let mut delta = 0;

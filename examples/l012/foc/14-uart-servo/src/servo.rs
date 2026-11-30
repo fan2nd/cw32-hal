@@ -65,7 +65,7 @@ impl Servo {
         if elapsed > 10_000 {
             self.position_lost = true;
         }
-        let sample = self.encoder.read_angle();
+        let sample = self.encoder.read_board_angle();
         let mut valid = false;
         if let Ok(angle) = sample {
             let delta = angle_delta(angle, self.previous);

@@ -4,12 +4,15 @@
 pub mod board_resources {
     include!("../../common/board_resources.rs");
 }
+#[path = "../../common/adc.rs"]
 pub mod adc;
 pub mod config;
 pub mod current_loop;
 pub mod global;
+#[path = "../../common/hardware.rs"]
 pub mod hardware;
 pub mod param;
+#[path = "../../common/mt6701.rs"]
 pub mod sensor;
 pub mod timing;
 pub use cw32_l012_foc_algorithms as foc;
@@ -25,6 +28,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cortex_m_rt::{ExceptionFrame, exception};
 use defmt_rtt as _;
 use embassy_cw32::{
+    interrupt::Priority,
     self as hal,
     adc::{Adc, Config as AdcConfig},
     gpio::{Flex, Level, Output, Speed},
@@ -119,7 +123,7 @@ fn main() -> ! {
     // reprogrammed below to the C project's ATIM-CC4 triggered scan.
     let adc1 = Adc::new_motor(board.current_adc.adc, current_loop::Irqs, adc_config).unwrap();
     let _adc2 = Adc::new(board.aux_adc.adc, adc_config).unwrap();
-    adc::auxiliary();
+    adc::auxiliary([5, 7]);
 
     let mut pwm = ComplementaryPwm::new(
         board.bridge.timer,
@@ -156,7 +160,7 @@ fn main() -> ! {
     // Arm the same ADC1 EOS path used by the C project before offset
     // calibration. MOE is still low, so the ISR only drains conversions and
     // cannot apply any voltage to the motor.
-    adc::current_loop(pwm_period);
+    adc::current_loop(pwm_period, Some(Priority::P0));
 
     let mut encoder = connect(board.encoder);
 
@@ -221,7 +225,7 @@ fn main() -> ! {
         calibration.direction,
         calibration.mechanical_zero
     );
-    let Ok(angle) = encoder.read_angle() else {
+    let Ok(angle) = encoder.read_board_angle() else {
         defmt::error!("SSI transfer failed");
         halt();
     };

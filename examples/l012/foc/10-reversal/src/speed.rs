@@ -76,7 +76,7 @@ impl SpeedLoop {
             publish(Report::BusFault { bus_mv });
             return;
         }
-        let sample = self.encoder.read_angle();
+        let sample = self.encoder.read_board_angle();
         let elapsed_us = now_us.wrapping_sub(self.sample_time_us);
         self.sample_time_us = now_us;
         let mechanical_angle = sample.unwrap_or(self.last_angle);

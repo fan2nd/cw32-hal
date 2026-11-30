@@ -4,10 +4,12 @@
 pub mod board_resources {
     include!("../../common/board_resources.rs");
 }
+#[path = "../../common/adc.rs"]
 pub mod adc;
 mod current_loop;
 mod diagnostic;
 mod pulse_sweep;
+#[path = "../../common/mt6701.rs"]
 mod sensor;
 mod timing;
 use crate::{board_resources::BoardResources, current_loop::*, sensor::connect, timing::Timing};
@@ -18,6 +20,7 @@ use cortex_m_rt::{ExceptionFrame, exception};
 use core::fmt::Write;
 use rtt_target::{ChannelMode, rtt_init, set_defmt_channel};
 use embassy_cw32::{
+    interrupt::Priority,
     self as hal,
     adc::{Adc, Config as AdcConfig},
     gpio::{Flex, Level, Output, Speed},
@@ -108,7 +111,7 @@ fn main() -> ! {
     // reprogrammed below to the C project's ATIM-CC4 triggered scan.
     let adc1 = Adc::new_motor(board.current_adc.adc, current_loop::Irqs, adc_config).unwrap();
     let _adc2 = Adc::new(board.aux_adc.adc, adc_config).unwrap();
-    adc::auxiliary();
+    adc::auxiliary([5, 7]);
 
     let mut pwm = ComplementaryPwm::new(
         board.bridge.timer,
@@ -145,7 +148,7 @@ fn main() -> ! {
     // Arm the same ADC1 EOS path used by the C project before offset
     // calibration. MOE is still low, so the ISR only drains conversions and
     // cannot apply any voltage to the motor.
-    adc::current_loop(pwm_period);
+    adc::current_loop(pwm_period, Some(Priority::P0));
 
     let mut encoder = connect(board.encoder);
 
@@ -218,7 +221,7 @@ fn main() -> ! {
             next_motion = 0;
         } else if stage == 3 && now.wrapping_sub(last_motion) >= 2000 {
             last_motion = now;
-            let raw = encoder.read_angle().ok();
+            let raw = encoder.read_raw_angle().ok();
             if STATE.load(Ordering::Acquire) == 3 && FAULT.load(Ordering::Acquire) == 0 {
                 motion[next_motion] = raw.map(|angle| (now, angle, RPM.load(Ordering::Relaxed)));
                 next_motion = (next_motion + 1) % motion.len();

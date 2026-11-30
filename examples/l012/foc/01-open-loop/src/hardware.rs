@@ -1,29 +1,9 @@
 //! Hardware peripherals and fixed-point conversions for the L012 FOC example.
 
 use crate::foc::{JD4631, PhaseCurrent};
-pub use crate::config::*;
-pub use crate::foc::sin_cos_q15_lut;
-
-/// Encoder resolution is a board/sensor choice, independent of motor data.
-/// The current L012 wiring uses the 14-bit AS5048A/MT6701-compatible frame.
-pub fn q15_from_adc(sample: u16, offset: u16) -> i16 {
-    let signed = i32::from(offset) - i32::from(sample);
-    // The C project feeds the calibrated ADC difference directly to Clarke /
-    // Park and tunes both PI loops in ADC-count units (M1_IQ_MAX_COUNTS=2000).
-    // Do not normalize by 2048 here: that multiplies the measured current by
-    // sixteen and makes a normal speed command saturate the power stage.
-    signed.clamp(-32_767, 32_767) as i16
-}
-
-/// Convert a calibrated ADC difference to mA using the board's 2.5 V bias,
-/// 50 mOhm shunt and 10x current amplifier. The bias itself is removed by the
-/// runtime offset sample before this function is called; no floating point or
-/// 64-bit intermediate is needed.
-pub fn current_ma_from_counts(counts: i16) -> i32 {
-    let output_mv =
-        i32::from(counts).saturating_mul(ADC_REFERENCE_MV as i32) / ADC_FULL_SCALE as i32;
-    output_mv.saturating_mul(1_000) / (CURRENT_SHUNT_MOHM * CURRENT_AMPLIFIER_GAIN) as i32
-}
+#[path = "../../common/hardware.rs"]
+mod board;
+pub use board::*;
 
 pub fn phase_current(a: u16, b: u16, offset_a: u16, offset_b: u16) -> PhaseCurrent {
     PhaseCurrent {
@@ -32,10 +12,6 @@ pub fn phase_current(a: u16, b: u16, offset_a: u16, offset_b: u16) -> PhaseCurre
     }
 }
 
-
-pub fn bus_voltage_mv(sample: u16) -> u32 {
-    u32::from(sample) * ADC_REFERENCE_MV * BUS_DIVIDER_RATIO / ADC_FULL_SCALE
-}
 
 pub fn electrical_angle(mechanical: u16, offset: u16) -> u16 {
     // The validated board handoff uses the inverted relative displacement
@@ -68,17 +44,6 @@ pub fn phase_step_for_rpm(target_rpm: u32) -> u32 {
     let turns = target_rpm.saturating_mul(u32::from(JD4631.pole_pairs));
     let quotient = SCALE / DENOMINATOR;
     turns.saturating_mul(quotient).max(1)
-}
-
-pub fn angle_delta(current: u16, previous: u16) -> i32 {
-    let delta = i32::from(current) - i32::from(previous);
-    if delta > 8_192 {
-        delta - 16_384
-    } else if delta < -8_192 {
-        delta + 16_384
-    } else {
-        delta
-    }
 }
 
 /// Keep one bad SSI frame from becoming a full speed-loop correction.

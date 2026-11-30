@@ -4,10 +4,12 @@
 pub mod board_resources {
     include!("../../common/board_resources.rs");
 }
+#[path = "../../common/adc.rs"]
 pub mod adc;
 pub mod config;
 pub mod current_loop;
 pub mod global;
+#[path = "../../common/hardware.rs"]
 pub mod hardware;
 pub mod param;
 pub mod sensor;
@@ -107,7 +109,7 @@ async fn main(spawner: Spawner) {
     // reprogrammed below to the C project's ATIM-CC4 triggered scan.
     let adc1 = Adc::new_motor(board.current_adc.adc, current_loop::Irqs, adc_config).unwrap();
     let _adc2 = Adc::new(board.aux_adc.adc, adc_config).unwrap();
-    adc::auxiliary();
+    adc::auxiliary([5, 7]);
 
     let mut pwm = ComplementaryPwm::new(
         board.bridge.timer,
@@ -144,7 +146,7 @@ async fn main(spawner: Spawner) {
     // Arm the same ADC1 EOS path used by the C project before offset
     // calibration. MOE is still low, so the ISR only drains conversions and
     // cannot apply any voltage to the motor.
-    adc::current_loop(pwm_period);
+    adc::current_loop(pwm_period, None);
 
     let mut encoder = connect(board.encoder);
 

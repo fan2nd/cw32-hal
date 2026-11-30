@@ -1,7 +1,11 @@
-//! Hardware peripherals and fixed-point conversions for the L012 FOC example.
+//! L012 FOC analog front-end values and ADC conversions.
 
-pub use crate::config::*;
-pub use crate::foc::sin_cos_q15_lut;
+pub const ADC_REFERENCE_MV: u32 = 5_000;
+pub const ADC_FULL_SCALE: u32 = 4_095;
+pub const BUS_DIVIDER_RATIO: u32 = 11; // C project: RV1=1, RV2=10.
+
+pub const CURRENT_SHUNT_MOHM: u32 = 50;
+pub const CURRENT_AMPLIFIER_GAIN: u32 = 10;
 
 pub fn q15_from_adc(sample: u16, offset: u16) -> i16 {
     let signed = i32::from(offset) - i32::from(sample);
@@ -21,21 +25,3 @@ pub fn current_ma_from_counts(counts: i16) -> i32 {
         i32::from(counts).saturating_mul(ADC_REFERENCE_MV as i32) / ADC_FULL_SCALE as i32;
     output_mv.saturating_mul(1_000) / (CURRENT_SHUNT_MOHM * CURRENT_AMPLIFIER_GAIN) as i32
 }
-
-pub fn bus_voltage_mv(sample: u16) -> u32 {
-    u32::from(sample) * ADC_REFERENCE_MV * BUS_DIVIDER_RATIO / ADC_FULL_SCALE
-}
-
-pub fn angle_delta(current: u16, previous: u16) -> i32 {
-    let delta = i32::from(current) - i32::from(previous);
-    if delta > 8_192 {
-        delta - 16_384
-    } else if delta < -8_192 {
-        delta + 16_384
-    } else {
-        delta
-    }
-}
-
-/// Minimum single-frame tolerance for 14-bit board-oriented SSI counts.
-pub const MAX_SAMPLE_DELTA_COUNTS: i32 = 512;

@@ -23,7 +23,7 @@
 
 03 和 05 的速度环以 2 kHz 运行，04 的位置和速度环以 1 kHz 运行，均在 SysTick 中断中执行。04 在同一次中断内先算位置误差，再算速度与转矩给定。16 kHz ADC1 电流中断优先级更高。主循环可独立处理应用任务。
 
-[板级资源分配](common/board_resources.rs) 集中列出引脚与外设。各例程维护自己的硬件初始化、中断和控制流程。[纯软件算法](foc-algorithms/) 提供三角查表、Clarke/Park、PI、SVPWM 与标定换算。[测时程序](algorithm-timing/) 单独运行。
+[板级资源分配](common/board_resources.rs) 集中列出引脚与外设。各例程在入口选择 ADC2 通道、配置中断并组织控制流程。共用的 [ADC 触发配置](common/adc.rs)、[模拟前端换算](common/analog.rs) 和 [MT6701 SSI 读取](common/mt6701.rs) 放在 common/。有感例程使用板级方向，06–09 读取原始角度供对照。[纯软件算法](foc-algorithms/) 提供三角查表、Clarke/Park、PI、SVPWM 与标定换算。[测时程序](algorithm-timing/) 单独运行。
 
 ## 参考板接线
 

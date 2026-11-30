@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../common/mt6701.rs"]
 mod sensor;
 
 pub mod board_resources {
@@ -282,7 +283,7 @@ fn main() -> ! {
         if report_ms == 10 {
             report_ms = 0;
             // 0xffff marks a failed read; every slot retains its original time.
-            samples[sample_count] = encoder.read_angle().unwrap_or(u16::MAX);
+            samples[sample_count] = encoder.read_board_angle().unwrap_or(u16::MAX);
             sample_count += 1;
             if sample_count == samples.len() {
                 defmt::info!("end_ms={} mech={=?}", motion_ms, &samples);
