@@ -1,77 +1,44 @@
-//! Position demand in the signed mechanical encoder frame.
-const IQ_LIMIT: i32 = 200;
-const MAX_RPM: i32 = 120;
-const SPEED_SCALE: i32 = 8;
-const INTEGRAL_SCALE: i32 = 2048;
-const SETTLE_COUNTS: i32 = 4;
-const WAKE_COUNTS: i32 = 12;
-const SETTLE_MS: u32 = 25;
+//! One bounded mechanical command arc, measured in MT6701 counts.
+pub const TRAVEL: i32 = 12_288;
+const TURN: i32 = 16_384;
+const WINDOW: i32 = 64;
 
-// Accumulate a small holding bias only near rest (within 1.4 mechanical degrees).
+/// On enable, choose the encoder revolution nearest the commanded travel arc.
+/// Subsequent feedback uses accumulated deltas, including excursions past zero.
+pub fn initial_position(relative: i32) -> i32 {
+    (relative + (TURN - TRAVEL) / 2).rem_euclid(TURN) - (TURN - TRAVEL) / 2
+}
+
+// Kp = 1/4 Iq count per encoder count; Kd = 2 Iq counts per rpm.
+const ASSIST_MAX: u32 = 64;
+const ASSIST_FADE_RPM_X8: u32 = 5 * 8;
+const IQ_LIMIT: i32 = 400;
+
 #[derive(Default)]
 pub struct PositionControl {
-    holding_integral: i32,
-    previous_error: i32,
-    quiet_ms: u32,
-    settled: bool,
+    quiet_since: Option<u32>,
+    pub settled: bool,
 }
 
 impl PositionControl {
-    pub fn settled(&self) -> bool {
-        self.settled
-    }
-
-    /// Return mechanical Iq in ADC counts and the reference speed in eighths of rpm.
-    pub fn update(&mut self, error: i32, rpm_x8: i32, elapsed_ms: u32) -> (i16, i32) {
-        if elapsed_ms == 0 {
-            *self = Self::default();
-        }
-        if self.settled {
-            if error.abs() < WAKE_COUNTS && rpm_x8.abs() < 8 * SPEED_SCALE {
-                return (0, 0);
-            }
-            self.settled = false;
-            self.quiet_ms = 0;
-        }
-        if error.abs() <= SETTLE_COUNTS && rpm_x8.abs() <= 2 * SPEED_SCALE {
-            self.quiet_ms += elapsed_ms.min(10);
-            self.holding_integral = 0;
-            if self.quiet_ms >= SETTLE_MS {
-                self.settled = true;
-                self.previous_error = 0;
-                return (0, 0);
-            }
+    /// Mechanical Iq demand. D acts on measured velocity to avoid setpoint kick.
+    pub fn update(&mut self, error: i32, rpm_x8: i32, now: u32) -> i16 {
+        self.settled = if error.unsigned_abs() <= WINDOW as u32 && rpm_x8.unsigned_abs() <= 40 {
+            now.wrapping_sub(*self.quiet_since.get_or_insert(now)) >= 200_000
         } else {
-            self.quiet_ms = 0;
-        }
-        // 8 position counts request 1 rpm. Keep fractional rpm down to one count.
-        let reference = error.clamp(-MAX_RPM * SPEED_SCALE, MAX_RPM * SPEED_SCALE);
-        let speed_error = reference - rpm_x8;
-        let proportional = speed_error * 3 / SPEED_SCALE;
-        let crossed = error != 0
-            && self.previous_error != 0
-            && error.signum() != self.previous_error.signum();
-        if elapsed_ms == 0 || crossed || error.abs() > 64 || rpm_x8.abs() > 4 * SPEED_SCALE {
-            self.holding_integral = 0;
-        } else if self.quiet_ms == 0 && proportional.abs() < IQ_LIMIT {
-            // Ki = 5/256 Iq counts per rpm per ms. Restrict the bias so it
-            // cannot mask a substantial braking request near the target.
-            self.holding_integral = (self.holding_integral
-                + speed_error * 5 * elapsed_ms.min(10) as i32)
-                .clamp(-32 * INTEGRAL_SCALE, 32 * INTEGRAL_SCALE);
-        }
-        if error != 0 || elapsed_ms == 0 {
-            self.previous_error = error;
-        }
-        if proportional != 0
-            && proportional.signum() != self.holding_integral.signum()
-            && (error == 0 || error.signum() == rpm_x8.signum())
-            && rpm_x8.abs() > reference.abs()
-        {
-            self.holding_integral = 0;
-        }
-        let iq = proportional + self.holding_integral / INTEGRAL_SCALE;
-        (iq.clamp(-IQ_LIMIT, IQ_LIMIT) as i16, reference)
+            self.quiet_since = None;
+            false
+        };
+        let iq = error / 4 - rpm_x8 / 4;
+        // One extra Iq count per encoder count outside the arrival window.
+        // Fade the assist with measured speed so it releases as motion resumes.
+        let amplitude = error
+            .unsigned_abs()
+            .saturating_sub(WINDOW as u32)
+            .min(ASSIST_MAX);
+        let weight = ASSIST_FADE_RPM_X8.saturating_sub(rpm_x8.unsigned_abs());
+        let assist = (amplitude * weight / ASSIST_FADE_RPM_X8) as i32;
+        (iq + error.signum() * assist).clamp(-IQ_LIMIT, IQ_LIMIT) as i16
     }
 }
 
@@ -80,57 +47,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responds_to_small_errors_and_brakes_before_arrival() {
-        for sign in [-1, 1] {
-            let mut control = PositionControl::default();
-            assert_eq!(control.update(sign * 16, 0, 0).0, (sign * 6) as i16);
-            for _ in 0..1000 {
-                assert_eq!(
-                    control.update(sign * 4096, 0, 1),
-                    ((sign * 200) as i16, sign * 120 * 8)
-                );
-            }
-            assert_eq!(
-                control.update(sign * 16, sign * 20 * 8, 1).0,
-                (-sign * 54) as i16
-            );
-        }
-    }
-
-    #[test]
-    fn settling_clears_bias_and_wakes_for_displacement_or_motion() {
+    fn drives_and_brakes_on_the_same_tick_in_both_directions() {
+        assert_eq!(initial_position(TRAVEL), TRAVEL);
+        assert_eq!(initial_position(TURN - 1), -1);
         for sign in [-1, 1] {
             let mut c = PositionControl::default();
-            for _ in 0..1000 {
-                c.update(32 * sign, 0, 1);
-            }
-            for _ in 0..25 {
-                assert_eq!(c.update(0, 0, 1).0, 0);
-            }
-            assert!(c.settled());
-            for _ in 0..200 {
-                assert_eq!(c.update(7 * sign, sign * 12, 1), (0, 0));
-            }
-            assert!(c.settled());
-            assert_eq!(c.update(12 * sign, 0, 1).0, (4 * sign) as i16);
-            assert!(!c.settled());
-            for _ in 0..25 {
-                c.update(0, 0, 1);
-            }
-            assert_eq!(c.update(0, sign * 64, 1).0, (-24 * sign) as i16);
-            assert!(!c.settled());
+            assert_eq!(c.update(sign * 655, 0, 0), (sign * 227) as i16);
+            assert_eq!(c.update(sign * 3786, 0, 0), (sign * 400) as i16);
+            assert_eq!(c.update(sign * 80, sign * 120, 1000), (-sign * 10) as i16);
         }
     }
 
     #[test]
-    fn crossing_and_reenable_clear_holding_bias() {
-        let mut control = PositionControl::default();
-        for _ in 0..1000 {
-            control.update(32, 0, 1);
+    fn assists_the_observed_stall_but_releases_at_speed_and_inside_the_window() {
+        for sign in [-1, 1] {
+            let mut c = PositionControl::default();
+            assert_eq!(c.update(sign * 168, 0, 0), (sign * 106) as i16);
+            assert_eq!(c.update(sign * 168, sign * 20, 1000), (sign * 69) as i16);
+            assert_eq!(c.update(sign * 168, sign * 40, 2000), (sign * 32) as i16);
+            assert_eq!(c.update(sign * 64, 0, 3000), (sign * 16) as i16);
         }
-        assert!(control.update(32, 0, 1).0 > 12);
-        control.update(0, 0, 1);
-        assert!(control.update(-8, 0, 1).0 < 0);
-        assert_eq!(control.update(0, 0, 0).0, 0);
+    }
+
+    #[test]
+    fn holds_without_integral_and_corrects_a_disturbance() {
+        let mut c = PositionControl::default();
+        c.update(0, 0, 0);
+        assert_eq!(c.update(0, 0, 200000), 0);
+        assert!(c.settled);
+        assert_eq!(c.update(80, 0, 201000), 36);
+        assert!(!c.settled);
     }
 }

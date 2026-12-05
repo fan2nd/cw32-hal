@@ -5,7 +5,7 @@ use crate::{
     config::*,
     global::*,
     hardware::{MAX_SAMPLE_DELTA_COUNTS, angle_delta, bus_voltage_mv},
-    position_control::PositionControl,
+    position_control::{PositionControl, TRAVEL, initial_position},
     sensor::Encoder,
     timing,
 };
@@ -14,6 +14,7 @@ use embassy_cw32::{adc::adc_irq_result, peripherals::ADC2};
 pub(crate) struct PositionLoop {
     _analog: Analog,
     command: i32,
+    measured: i32,
     control: PositionControl,
     pwm: Bridge,
     encoder: Encoder<'static>,
@@ -44,6 +45,7 @@ pub(crate) fn install(
         active: false,
         rpm_x8: 0,
         command: 0,
+        measured: 0,
         control: PositionControl::default(),
     };
     let control = cortex_m::singleton!(: PositionLoop = state).unwrap();
@@ -67,10 +69,10 @@ impl PositionLoop {
             && pot.is_some()
             && bus.is_some_and(|v| (BUS_MIN_MV..=BUS_MAX_MV).contains(&v))
             && (!self.active || (delta.abs() <= MAX_SAMPLE_DELTA_COUNTS && us <= 10_000));
-        if !stopped && !valid {
+        if !valid {
             CURRENT_FAULT.store(1, Ordering::Release);
         }
-        if stopped || CURRENT_FAULT.load(Ordering::Acquire) != 0 {
+        if CURRENT_FAULT.load(Ordering::Acquire) != 0 {
             CURRENT_OUTPUT_ENABLE.store(0, Ordering::Release);
             self.pwm.set_master_output_enable(false);
             CURRENT_IQ_REFERENCE.store(0, Ordering::Relaxed);
@@ -78,10 +80,11 @@ impl PositionLoop {
             if self.active && !stopped {
                 publish(Report::Fault);
             }
-            if stopped {
+            if stopped && valid {
                 CURRENT_FAULT.store(0, Ordering::Release);
             }
             self.active = false;
+            self.control = PositionControl::default();
             self.rpm_x8 = 0;
             return;
         }
@@ -97,16 +100,18 @@ impl PositionLoop {
         let command =
             i32::from(pot.unwrap().clamp(POT_MIN_COUNTS, POT_MAX_COUNTS) - POT_MIN_COUNTS);
         let span = i32::from(POT_MAX_COUNTS - POT_MIN_COUNTS);
-        let turn = i32::from(ENCODER_COUNTS_PER_REV);
         if !self.active || (command - self.command).abs() >= 4 || command == 0 || command == span {
             self.command = command;
         }
-        let target = self.command * turn / span;
-        let measured = angle_delta(self.previous, zero).rem_euclid(turn);
-        let error = angle_delta(target.rem_euclid(turn) as u16, measured as u16);
-        let elapsed_ms = if self.active { (us / 1000).max(1) } else { 0 };
-        let (iq, reference) = self.control.update(error, self.rpm_x8, elapsed_ms);
-        let request = (!self.control.settled()).then_some(iq);
+        let target = self.command * TRAVEL / span;
+        self.measured = if self.active {
+            self.measured.saturating_add(delta)
+        } else {
+            initial_position(angle_delta(self.previous, zero))
+        };
+        let measured = self.measured;
+        let error = target.saturating_sub(measured);
+        let iq = self.control.update(error, self.rpm_x8, now);
         CURRENT_ELECTRICAL_ANGLE.store(
             u32::from(self.calibration.angle(self.previous)),
             Ordering::Relaxed,
@@ -115,14 +120,10 @@ impl PositionLoop {
             self.calibration.step_for_rpm(self.rpm_x8 / 8, PWM_HZ),
             Ordering::Relaxed,
         );
-        let iq = self.calibration.electrical_iq(request.unwrap_or(0));
+        let iq = self.calibration.electrical_iq(iq);
         CURRENT_IQ_REFERENCE.store(iq, Ordering::Relaxed);
         cortex_m::interrupt::free(|_| {
-            if request.is_none() {
-                CURRENT_OUTPUT_ENABLE.store(0, Ordering::Release);
-                self.pwm.set_master_output_enable(false);
-                CURRENT_RESET.store(1, Ordering::Release);
-            } else if CURRENT_FAULT.load(Ordering::Relaxed) == 0 {
+            if CURRENT_FAULT.load(Ordering::Relaxed) == 0 {
                 CURRENT_OUTPUT_ENABLE.store(1, Ordering::Release);
                 self.pwm.set_master_output_enable(true);
             }
@@ -134,8 +135,7 @@ impl PositionLoop {
                 target,
                 measured,
                 error,
-                reference,
-                settled: self.control.settled(),
+                settled: self.control.settled,
                 rpm: self.rpm_x8 / 8,
                 iqref: iq,
                 id: CURRENT_ID.load(Ordering::Relaxed),
