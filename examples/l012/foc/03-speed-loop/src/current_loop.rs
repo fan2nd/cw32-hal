@@ -1,12 +1,13 @@
 //! ADC1 current-loop interrupt and the power-stage output gate.
-use crate::config::{CURRENT_TRIP_COUNTS, PROBE_VOLTAGE_LIMIT_Q15};
+use crate::config::CURRENT_TRIP_COUNTS;
+use crate::telemetry::{publish, Report};
 use crate::global::*;
 use crate::hardware::sin_cos_q15_lut;
 use core::sync::atomic::Ordering;
-use embassy_cw32 as hal;
+use embassy_cw32::{self as hal, pac::ATIM};
+use crate::{foc::{FocController, svpwm}, prediction::Rotor, timing::sample_clock};
 use embassy_cw32::adc::{adc_irq_clear, adc_irq_enable_eos, adc_irq_eos, adc_irq_result};
 use embassy_cw32::interrupt::typelevel::{ADC1, Handler};
-use embassy_cw32::timer::Channel;
 
 /// SysTick owns the PWM handle, while the ADC ISR may asynchronously
 /// force MOE low.  Always publish the gate before asserting MOE so the ISR can
@@ -48,18 +49,18 @@ impl Handler<ADC1> for Adc1CurrentLoop {
             return;
         }
 
-        // Predict the angle at the exact current-loop instant. The SysTick
-        // SSI read periodically re-anchors this accumulator; between reads the
-        // ISR advances it by the measured electrical speed.
-        let step = CURRENT_ANGLE_STEP.load(Ordering::Relaxed) as u16;
-        let angle = CURRENT_ELECTRICAL_ANGLE
-            .load(Ordering::Relaxed)
-            .wrapping_add(u32::from(step)) as u16;
-        CURRENT_ELECTRICAL_ANGLE.store(u32::from(angle), Ordering::Relaxed);
-        CURRENT_APPLIED_ANGLE.store(angle, Ordering::Relaxed);
-        let (sin, cos) = sin_cos_q15_lut(angle);
+        let rotor = cortex_m::interrupt::free(|cs| ROTOR.borrow(cs).get());
+        let period = u32::from(ATIM.arr().read().arr());
+        let trigger = u32::from(ATIM.ccr4().read().ccr4());
+        let (now, phase) = carrier_phase(period);
+        // PWM2 OC4REF rises on the up-count compare. ADC1 takes two
+        // consecutive samples (30 acquisition + 15 conversion cycles, PCLK/2).
+        // Use the mean of the two hold instants for Clarke/Park.
+        let elapsed = if phase >= trigger { phase - trigger } else { 2*period + phase - trigger };
+        let adc_time = now.wrapping_sub(clock_ticks(elapsed)).wrapping_add(clock_ticks(105));
+        let (sin, cos) = sin_cos_q15_lut(rotor.at(adc_time));
         let iq_reference = CURRENT_IQ_REFERENCE.load(Ordering::Relaxed);
-        let duty = cortex_m::interrupt::free(|cs| {
+        let voltage = cortex_m::interrupt::free(|cs| {
             let mut filter = CURRENT_SAMPLE_FILTER.borrow(cs).borrow_mut();
             let mut controller = CURRENT_CONTROLLER.borrow(cs).borrow_mut();
             if CURRENT_RESET.load(Ordering::Relaxed) != 0 {
@@ -78,38 +79,27 @@ impl Handler<ADC1> for Adc1CurrentLoop {
             {
                 CURRENT_FAULT.store(1, Ordering::Release);
                 hal::timer::complementary_pwm::irq_moe::<hal::peripherals::ATIM>(false);
+                publish(Report::PhaseCurrent);
                 return None;
             }
             controller.iq_reference = iq_reference;
-            controller.voltage_limit = if CURRENT_PROBE_ACTIVE.load(Ordering::Relaxed) != 0 {
-                PROBE_VOLTAGE_LIMIT_Q15
-            } else {
-                27_000
-            };
-            let duty = controller.update(currents, sin, cos);
-            CURRENT_ID.store(controller.measured_id, Ordering::Relaxed);
-            CURRENT_IQ.store(controller.measured_iq, Ordering::Relaxed);
-            Some(duty)
+            controller.voltage_limit = 27_000; // Existing d-axis output range.
+            let voltage = controller.update_dq_with_vq(currents, sin, cos, None, i16::MAX);
+            Some(voltage)
         });
-        let Some(duty) = duty else {
+        let Some(voltage) = voltage else {
             adc_irq_enable_eos::<hal::peripherals::ADC1>(true);
             return;
         };
         let total = CURRENT_LOOP_TOTAL.load(Ordering::Relaxed);
         CURRENT_LOOP_TOTAL.store(total.wrapping_add(1), Ordering::Relaxed);
-        let period = hal::timer::complementary_pwm::irq_arr::<hal::peripherals::ATIM>();
-        hal::timer::complementary_pwm::irq_ccr::<hal::peripherals::ATIM>(
-            Channel::Ch1,
-            ((u32::from(duty.a) * period) >> 15).min(65_535) as u16,
-        );
-        hal::timer::complementary_pwm::irq_ccr::<hal::peripherals::ATIM>(
-            Channel::Ch2,
-            ((u32::from(duty.b) * period) >> 15).min(65_535) as u16,
-        );
-        hal::timer::complementary_pwm::irq_ccr::<hal::peripherals::ATIM>(
-            Channel::Ch3,
-            ((u32::from(duty.c) * period) >> 15).min(65_535) as u16,
-        );
+        if !apply_voltage(rotor, voltage, period) {
+            publish(Report::PwmDeadline);
+            CURRENT_FAULT.store(1, Ordering::Release);
+            hal::timer::complementary_pwm::irq_moe::<hal::peripherals::ATIM>(false);
+            adc_irq_enable_eos::<hal::peripherals::ADC1>(true);
+            return;
+        }
         // CCR writes are preloaded. Wait one full ADC trigger interval for
         // this start's duties to latch before connecting the power stage.
         if CURRENT_FAULT.load(Ordering::Relaxed) == 0 {
@@ -122,6 +112,50 @@ impl Handler<ADC1> for Adc1CurrentLoop {
         }
         adc_irq_enable_eos::<hal::peripherals::ADC1>(true);
     }
+}
+
+// Both timers use PCLK; ATIM has PSC=0, BTIM1 has divisor 64.
+fn clock_ticks(counts: u32) -> u16 {
+    ((counts + 32) >> 6) as u16
+}
+
+fn carrier_phase(top: u32) -> (u16, u32) {
+    loop {
+        let down = ATIM.cr1().read().dir();
+        let now = sample_clock();
+        let count = u32::from(ATIM.cnt().read().cnt());
+        if ATIM.cr1().read().dir() == down {
+            return (now, if down { 2 * top - count } else { count });
+        }
+    }
+}
+
+fn apply_voltage(rotor: Rotor, voltage: (i32, i32), top: u32) -> bool {
+    // REP=0: preloads transfer at the next counter reversal. If inverse
+    // Park/SVPWM straddles that event, retarget the following reversal
+    // without integrating the current PI a second time.
+    for _ in 0..2 {
+        let (now, phase) = carrier_phase(top);
+        let remaining = if phase < top { top - phase } else { 2 * top - phase };
+        let latch = now.wrapping_add(clock_ticks(remaining));
+        let angle = rotor.at(latch);
+        let (sin, cos) = sin_cos_q15_lut(angle);
+        let (alpha, beta) = FocController::stationary_voltage(voltage, sin, cos);
+        let duty = svpwm(alpha, beta);
+        let compare = |d: u16| ((u32::from(d) * (top + 1)) >> 15) as u16;
+        let (a,b,c) = (compare(duty.a),compare(duty.b),compare(duty.c));
+        // Leave two BTIM ticks (128 peripheral clocks) for the three writes.
+        if (latch.wrapping_sub(sample_clock()) as i16) > 2 {
+            ATIM.ccr1().write(|v| v.set_ccr1(a));
+            ATIM.ccr2().write(|v| v.set_ccr2(b));
+            ATIM.ccr3().write(|v| v.set_ccr3(c));
+            return true;
+        }
+        while (latch.wrapping_sub(sample_clock()) as i16) >= 0 {
+            core::hint::spin_loop();
+        }
+    }
+    false
 }
 
 hal::bind_interrupts!(pub struct Irqs {

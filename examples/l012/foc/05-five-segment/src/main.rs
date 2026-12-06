@@ -225,7 +225,7 @@ fn main() -> ! {
         calibration.direction,
         calibration.mechanical_zero
     );
-    let Ok(angle) = encoder.read_board_angle() else {
+    let Ok(angle) = encoder.read_initial_angle() else {
         defmt::error!("SSI transfer failed");
         halt();
     };

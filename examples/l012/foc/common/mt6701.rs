@@ -29,6 +29,18 @@ impl<'d> Encoder<'d> {
         Self { spi, cs }
     }
 
+    /// A first-frame timeout leaves the HAL controller flushed and re-enabled.
+    /// Start a fresh SSI frame after the encoder has seen CS idle.
+    pub fn read_initial_angle(&mut self) -> Result<u16, spi::Error> {
+        match self.read_board_angle() {
+            Err(spi::Error::PollTimeout) => {
+                cortex_m::asm::delay(192);
+                self.read_board_angle()
+            }
+            result => result,
+        }
+    }
+
     #[inline]
     pub fn read_raw_angle(&mut self) -> Result<u16, spi::Error> {
         self.read_frame::<true>()
@@ -45,8 +57,32 @@ impl<'d> Encoder<'d> {
 
     #[inline]
     fn read_frame<const BOUNDED: bool>(&mut self) -> Result<u16, spi::Error> {
-        let mut frame = [0u8; 3];
         self.cs.set_low();
+        self.finish_frame::<BOUNDED>().map(|bits| (bits >> 10) as u16)
+    }
+
+    /// Timestamp the SSI frame at CS assertion, before clocks or ISR delays.
+    pub fn read_timed_board_angle(&mut self, clock: impl FnOnce() -> u16)
+        -> Result<(u16, u16), FrameError>
+    {
+        let stamp = cortex_m::interrupt::free(|_| {
+            self.cs.set_low();
+            clock()
+        });
+        let bits = self.finish_frame::<true>().map_err(FrameError::Transfer)?;
+        // MSB-first CRC-6, x^6 + x + 1, over the 14 angle and four status bits.
+        let mut remainder = bits;
+        for bit in (6..24).rev() {
+            if remainder & (1 << bit) != 0 {
+                remainder ^= 0x43 << (bit - 6);
+            }
+        }
+        if remainder != 0 { return Err(FrameError::Crc); }
+        Ok((board_angle((bits >> 10) as u16), stamp))
+    }
+
+    fn finish_frame<const BOUNDED: bool>(&mut self) -> Result<u32, spi::Error> {
+        let mut frame = [0u8; 3];
         let result = if BOUNDED {
             self.spi.blocking_transfer_in_place_bounded(&mut frame, 256)
         } else {
@@ -54,9 +90,12 @@ impl<'d> Encoder<'d> {
         };
         self.cs.set_high();
         result?;
-        Ok((u16::from(frame[0]) << 6) | (u16::from(frame[1]) >> 2))
+        Ok(u32::from_be_bytes([0, frame[0], frame[1], frame[2]]))
     }
 }
+
+#[derive(Clone, Copy, Debug, defmt::Format)]
+pub enum FrameError { Transfer(spi::Error), Crc }
 
 #[inline]
 fn board_angle(raw: u16) -> u16 {

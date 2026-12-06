@@ -13,5 +13,5 @@ pub const POT_MAX_RPM: i32 = 600;
 
 pub const PROBE_VOLTAGE_LIMIT_Q15: i16 = 6_000;
 
-pub const IQ_LIMIT_COUNTS: i16 = 200;
+pub use cw32_l012_foc_algorithms::RUN_CURRENT_COUNTS as IQ_LIMIT_COUNTS;
 pub const CURRENT_TRIP_COUNTS: u16 = 2_000;

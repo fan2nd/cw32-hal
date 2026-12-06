@@ -94,24 +94,21 @@ fn reply(frame: &[u8], out: &mut [u8; 48]) {
                 crate::wave::subscribe(frame[2]);
                 true
             }
-            8 | 9 => true,
+            8 | 9 | 11 => true,
             10 if s.heartbeat.is_some() => {
                 let word = |n: usize| u16::from_le_bytes([frame[n], frame[n + 1]]);
                 let speed_kp = word(12);
                 let speed_ki = word(14);
                 let position_kp = word(16);
-                if speed_kp <= 512 && speed_ki <= 128 && (1..=64).contains(&position_kp) {
-                    crate::global::CURRENT_CONTROLLER
-                        .borrow(cs)
-                        .borrow_mut()
-                        .set_current_gains([word(4), word(6), word(8), word(10)]);
-                    s.command.speed_kp = speed_kp as i16;
-                    s.command.speed_ki = speed_ki as i16;
-                    s.command.pos_gain = position_kp as i16;
-                    true
-                } else {
-                    false
-                }
+
+                crate::global::CURRENT_CONTROLLER
+                    .borrow(cs)
+                    .borrow_mut()
+                    .set_current_gains([word(4), word(6), word(8), word(10)]);
+                s.command.speed_kp = speed_kp as i16;
+                s.command.speed_ki = speed_ki as i16;
+                s.command.pos_gain = position_kp as i16;
+                true
             }
             6 => {
                 crate::wave::subscribe(0);
@@ -180,6 +177,20 @@ fn reply(frame: &[u8], out: &mut [u8; 48]) {
         out[12..14].copy_from_slice(&state.command.speed_kp.to_le_bytes());
         out[14..16].copy_from_slice(&state.command.speed_ki.to_le_bytes());
         out[16..18].copy_from_slice(&state.command.pos_gain.to_le_bytes());
+    }
+    if frame[2] == 11 {
+        use crate::global::{CURRENT_ADC_A, CURRENT_ADC_B, CURRENT_OFFSET_A, CURRENT_OFFSET_B};
+        let values = interrupt::free(|_| {
+            [
+                CURRENT_ADC_A.load(Ordering::Relaxed),
+                CURRENT_ADC_B.load(Ordering::Relaxed),
+                CURRENT_OFFSET_A.load(Ordering::Relaxed),
+                CURRENT_OFFSET_B.load(Ordering::Relaxed),
+            ]
+        });
+        for (dst, value) in out[4..12].chunks_exact_mut(2).zip(values) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
     }
     if frame[2] == 8 {
         for (dst, counter) in out[4..16].chunks_exact_mut(4).zip([

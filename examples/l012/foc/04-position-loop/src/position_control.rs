@@ -12,7 +12,9 @@ pub fn initial_position(relative: i32) -> i32 {
 // Kp = 1/4 Iq count per encoder count; Kd = 2 Iq counts per rpm.
 const ASSIST_MAX: u32 = 64;
 const ASSIST_FADE_RPM_X8: u32 = 5 * 8;
-const IQ_LIMIT: i32 = 400;
+#[path = "../../common/current_budget.rs"]
+mod current_budget;
+const IQ_LIMIT: i32 = current_budget::RUN_CURRENT_COUNTS as i32;
 
 #[derive(Default)]
 pub struct PositionControl {
@@ -53,7 +55,7 @@ mod tests {
         for sign in [-1, 1] {
             let mut c = PositionControl::default();
             assert_eq!(c.update(sign * 655, 0, 0), (sign * 227) as i16);
-            assert_eq!(c.update(sign * 3786, 0, 0), (sign * 400) as i16);
+            assert_eq!(c.update(sign * 3786, 0, 0), (sign * 410) as i16);
             assert_eq!(c.update(sign * 80, sign * 120, 1000), (-sign * 10) as i16);
         }
     }

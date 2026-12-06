@@ -14,13 +14,14 @@ use embassy_cw32::{self as hal, adc::adc_irq_result, eau::Eau, peripherals::EAU}
 const NO_MOTION_TIMEOUT_US: u32 = 2_000_000;
 const MAX_ENCODER_INTERVAL_US: u32 = 10_000;
 const REVERSE_TRIP_RPM: i32 = 20;
-const OVERSPEED_TRIP_RPM: i32 = POT_MAX_RPM + 60;
+
 
 pub(crate) struct SpeedLoop {
     _analog: Analog,
     pwm: Bridge,
     encoder: Encoder<'static>,
     calibration: Calibration,
+    clock_hz: u32,
     speed: SpeedController,
     eau: Option<Eau<EAU>>,
     sample_time_us: u32,
@@ -46,6 +47,7 @@ pub(crate) fn install(
         pwm,
         encoder,
         calibration,
+        clock_hz: hal::rcc::clocks().pclk.0 / 64,
         eau: Eau::new().ok(),
         speed: SpeedController::new(POT_MAX_RPM).with_gains(125, 6),
         sample_time_us: timing::Timing::micros(),
@@ -98,22 +100,14 @@ impl SpeedLoop {
             publish(Report::BusFault { bus_mv });
             return;
         }
-        let sample = self.encoder.read_board_angle();
+        let sample = self.encoder.read_timed_board_angle(crate::timing::sample_clock);
         let elapsed_us = now_us.wrapping_sub(self.sample_time_us);
         self.sample_time_us = now_us;
-        let mechanical_angle = sample.unwrap_or(self.last_angle);
+        let mechanical_angle = sample.map(|(angle, _)| angle).unwrap_or(self.last_angle);
         let delta = angle_delta(mechanical_angle, self.last_angle);
-        // At the trip speed a valid displacement grows with the sample interval.
-        // Keep the original single-frame tolerance for short intervals.
-        let limit = MAX_SAMPLE_DELTA_COUNTS.max(
-            (OVERSPEED_TRIP_RPM as u32 * u32::from(ENCODER_COUNTS_PER_REV) / 60
-                * elapsed_us.min(MAX_ENCODER_INTERVAL_US))
-            .div_ceil(1_000_000) as i32
-                + 2,
-        );
         let timing_fault = elapsed_us == 0 || elapsed_us > MAX_ENCODER_INTERVAL_US;
         if check_drive
-            && (sample.is_err() || (self.command_active && (timing_fault || delta.abs() > limit)))
+            && (sample.is_err() || (self.command_active && timing_fault))
         {
             CURRENT_OUTPUT_ENABLE.store(0, Ordering::Release);
             self.pwm.set_master_output_enable(false);
@@ -121,30 +115,19 @@ impl SpeedLoop {
             CURRENT_FAULT.store(1, Ordering::Release);
             if let Err(error) = sample {
                 publish(Report::TransferFault { error, elapsed_us });
-            } else if timing_fault {
-                publish(Report::IntervalFault { elapsed_us });
             } else {
-                publish(Report::JumpFault {
-                    previous: self.last_angle,
-                    sample: mechanical_angle,
-                    delta,
-                    limit,
-                    elapsed_us,
-                });
+                publish(Report::IntervalFault { elapsed_us });
             }
             return;
         }
         let electrical_angle = self.calibration.angle(mechanical_angle);
-        if sample.is_ok() {
-            CURRENT_ELECTRICAL_ANGLE.store(u32::from(electrical_angle), Ordering::Relaxed);
-        }
         self.last_angle = mechanical_angle;
         let control_us = if self.command_active {
             elapsed_us
         } else {
             SPEED_PERIOD_US
         };
-        // At 3 rpm a 500 us sample advances only 0 or 1 encoder count.
+        // At 3 rpm a 1 ms sample advances less than one encoder count on average.
         // Keep fractional rpm through the filter and round only for integer-rpm consumers.
         let raw_rpm_x64 = if self.command_active {
             delta * 234_375 / elapsed_us as i32
@@ -158,10 +141,11 @@ impl SpeedLoop {
             (difference + difference.signum() * (FILTER_SAMPLES / 2)) / FILTER_SAMPLES;
         let filtered = self.speed_feedback_rpm_x64;
         let feedback_rpm = (filtered + filtered.signum() * 32) / 64;
-        CURRENT_ANGLE_STEP.store(
-            self.calibration.step_for_rpm(feedback_rpm, PWM_HZ),
-            Ordering::Relaxed,
-        );
+        if let Ok((_, stamp)) = sample {
+            let rotor = crate::prediction::Rotor::new(electrical_angle, stamp, filtered,
+                self.calibration.direction * self.calibration.pole_pairs, self.clock_hz);
+            cortex_m::interrupt::free(|cs| ROTOR.borrow(cs).set(rotor));
+        }
         let pot = pot_now;
         if pot <= POT_ZERO_COUNTS {
             self.command_rpm_latched = 0;
@@ -205,7 +189,6 @@ impl SpeedLoop {
                 self.no_motion_us = self.no_motion_us.saturating_add(control_us);
             }
             if feedback_rpm <= -REVERSE_TRIP_RPM
-                || feedback_rpm >= OVERSPEED_TRIP_RPM
                 || self.no_motion_us >= NO_MOTION_TIMEOUT_US
             {
                 let timeout_iq_reference = CURRENT_IQ_REFERENCE.load(Ordering::Relaxed);
@@ -228,8 +211,8 @@ impl SpeedLoop {
             let iq_reference = if target_rpm == 0 {
                 // Taper braking near rest so feedback noise cannot demand full reverse torque.
                 self.speed.reset();
-                (-filtered.min(raw_rpm_x64).max(0) * i32::from(IQ_LIMIT_COUNTS) / (5 * 64))
-                    .clamp(-i32::from(IQ_LIMIT_COUNTS), i32::from(IQ_LIMIT_COUNTS))
+                (-i64::from(filtered.min(raw_rpm_x64).max(0)) * 5 / 8)
+                    .max(-i64::from(IQ_LIMIT_COUNTS))
                     as i16
             } else {
                 self.speed.update_relative(
@@ -247,10 +230,7 @@ impl SpeedLoop {
                     },
                 )
             };
-            CURRENT_IQ_REFERENCE.store(
-                self.calibration.electrical_iq(iq_reference),
-                Ordering::Relaxed,
-            );
+            CURRENT_IQ_REFERENCE.store(self.calibration.electrical_iq(iq_reference), Ordering::Relaxed);
             if !self.command_active {
                 CURRENT_OUTPUT_ENABLE.store(0, Ordering::Release);
                 self.pwm.set_master_output_enable(false);
@@ -269,23 +249,7 @@ impl SpeedLoop {
             self.log_elapsed_us
                 .saturating_add(if self.command_active { elapsed_us } else { 0 });
         if self.log_elapsed_us >= 1_000_000 {
-            publish(Report::Running {
-                moe: self.pwm.get_master_output_enable(),
-                pot,
-                target_rpm,
-                feedback_rpm,
-                iqref: CURRENT_IQ_REFERENCE.load(Ordering::Relaxed),
-                id: CURRENT_ID.load(Ordering::Relaxed),
-                iq: CURRENT_IQ.load(Ordering::Relaxed),
-                mechanical_angle,
-                electrical_angle,
-                applied_angle: CURRENT_APPLIED_ANGLE.load(Ordering::Relaxed),
-                adc_a: CURRENT_ADC_A.load(Ordering::Relaxed),
-                adc_b: CURRENT_ADC_B.load(Ordering::Relaxed),
-                offset_a: CURRENT_OFFSET_A.load(Ordering::Relaxed),
-                offset_b: CURRENT_OFFSET_B.load(Ordering::Relaxed),
-                bus_mv,
-            });
+            publish(Report::Running(feedback_rpm));
             CURRENT_LOOP_COUNT.store(0, Ordering::Relaxed);
             self.log_elapsed_us = 0;
         }

@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+use cw32_l012_foc_algorithms::RUN_CURRENT_COUNTS;
+
 pub mod board_resources {
     include!("../../common/board_resources.rs");
 }
@@ -303,7 +305,7 @@ async fn main(spawner: Spawner) {
         let iq = if rpm.abs() >= 240 {
             0
         } else {
-            (i32::from(command) * 200 / i32::from(POT_MAX_COUNTS - POT_MIN_COUNTS)) as i16
+            (i32::from(command) * i32::from(RUN_CURRENT_COUNTS) / i32::from(POT_MAX_COUNTS - POT_MIN_COUNTS)) as i16
         };
         CURRENT_ELECTRICAL_ANGLE.store(u32::from(calibration.angle(previous)), Ordering::Relaxed);
         CURRENT_ANGLE_STEP.store(calibration.step_for_rpm(rpm, PWM_HZ), Ordering::Relaxed);

@@ -1,2 +1,58 @@
 *{box-sizing:border-box}body{margin:0;background:#eff3f4;color:#182d35;font:14px "Source Sans 3",system-ui,sans-serif}main{max-width:820px;margin:clamp(0px,3vh,30px) auto;background:white;border:1px solid #c8d4d7;border-radius:12px;overflow:hidden}header,.status,nav,footer,#modeRow{display:flex;align-items:center;gap:12px}header{padding:12px 20px;background:#163b43;color:#fff}h1{font-size:21px;margin:0 auto 0 0}button,select,input{font:inherit;color:inherit;border:1px solid #93a8ad;border-radius:6px;background:white;padding:5px 10px;min-height:34px}button{cursor:pointer;font-weight:600}header button{color:#163b43}button:disabled{opacity:.52;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #0098ac;outline-offset:1px}.status{padding:9px 20px;border-bottom:1px solid #d4dfe0;gap:24px}.status b{margin-left:4px}#alarm{color:#a53a19}nav{padding:10px 20px 0;gap:4px}nav button{border-color:transparent}nav [aria-pressed=true],#apply{background:#09625c;color:white}form{padding:8px 20px 12px}#modeRow{height:39px}#fields{display:grid;grid-template-columns:1fr 1fr;gap:6px 18px;align-content:start;min-height:128px;padding:6px 0}#fields label{display:grid;grid-template-columns:1fr minmax(66px,42%);align-items:center;gap:4px}input{width:100%;font-variant-numeric:tabular-nums}footer{justify-content:flex-end}output{margin-right:auto;color:#39575f}#release{color:#913916}.feedback{display:grid;grid-template-columns:repeat(3,1fr);background:#e9f2f1;padding:10px 20px}.feedback b{display:block;font:600 21px ui-monospace,monospace;margin-top:3px}.feedback small{color:#3e6265}dialog{max-width:420px;border:1px solid #93a8ad;border-radius:8px}dialog::backdrop{background:#13343866}[hidden]{display:none!important}@media(max-height:520px){main{margin:0 auto}}
 #waves{padding:6px 20px 10px}.waveTools,.plot>div{display:flex;align-items:center;gap:8px}.waveTools{height:38px}.waveTools strong{white-space:nowrap}.waveTools #loss{margin-right:auto;font-size:12px}.waveTools input{width:90px;min-height:24px}.plot>div{font-weight:600;height:26px}.plot small{font-weight:400;color:#40616a}.plot span{margin-left:auto;font:12px ui-monospace,monospace}.plot canvas{width:100%;height:clamp(50px,calc((100vh - 310px)/3),160px);display:block;touch-action:none}.plot i{font-style:normal;margin-left:8px}#waveRelease{margin-left:auto;border-color:#a66249;color:#813a20}#timeAxis{display:flex;justify-content:space-between;margin-left:40px;font:12px ui-monospace,monospace;color:#415b62}
+
+main{max-width:1180px}
+#waves{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:16px}
+.scopeBody{min-width:0}
+#gainPanel{align-self:start;border-left:1px solid #cfdddd;padding:5px 0 0 16px}
+.gainHead{display:flex;align-items:center;gap:8px}.gainHead h2{font-size:16px;margin:0}.gainHead select{display:none}
+.gainGroup{display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;margin:9px 0}.gainGroup strong{grid-column:1/-1}
+.gainGroup label{display:flex;align-items:center;gap:4px;color:#38555b;font-size:12px}.gainGroup input{min-width:0;padding:3px 4px}
+#gainPanel>button{background:#09625c;color:white}.gainGroup input::-webkit-inner-spin-button{appearance:none}
+#gainPanel output{display:block;font-size:12px;overflow-wrap:anywhere}
+@media(max-width:850px),(max-height:575px){
+ #waves{grid-template-columns:minmax(0,1fr);gap:4px}
+ #gainPanel{order:-1;border:0;border-bottom:1px solid #cfdddd;padding:4px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+ .gainHead select{display:block}.gainGroup{display:none;margin:0}.gainGroup.selected{display:flex}.gainGroup strong{display:none}.gainGroup input{width:66px}
+ #gainPanel output{flex:1 1 90px} .plot canvas{height:clamp(35px,calc((100vh - 337px)/3),150px)}
+}
+@media(max-height:520px){
+ header{padding:5px 14px}.status{padding:4px 14px}nav{padding:4px 14px 0}
+ #waves{padding:3px 14px 4px}.waveTools{height:31px}
+ .plot>div{height:21px}.plot canvas{height:clamp(26px,calc((100vh - 290px)/3),62px)}
+}
+
+/* Single workspace. The scope stays mounted while editing either form. */
+main{margin:0 auto}
+.feedback{display:flex;align-items:center;gap:24px;padding:5px 16px}
+.feedback b{display:inline;margin-left:6px;font-size:15px}
+#waves{grid-template-columns:minmax(0,1fr) minmax(218px,32%);gap:14px;padding:6px 14px}
+.settings{min-width:0;border-left:1px solid #cfdddd;padding-left:12px}
+#editor{padding:0}
+#modeRow{height:auto;justify-content:space-between}
+#fields{min-height:0;grid-template-columns:1fr;gap:3px;padding:6px 0}
+#fields label{grid-template-columns:minmax(0,1fr) minmax(74px,40%)}
+#fields input,.settings select,.gainGroup input{min-height:26px;padding:2px 5px}
+.settings footer{justify-content:flex-start;gap:6px;flex-wrap:wrap}
+#notice{order:1;flex-basis:100%;font-size:12px}#notice:empty{display:none}
+#gainPanel{border:0;border-top:1px solid #cfdddd;margin-top:7px;padding:6px 0 0;display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}
+.gainHead,#gainNotice{grid-column:1/-1}
+.gainGroup{display:block;margin:0}.gainGroup label{margin:2px 0}.gainGroup input{width:100%}
+#gainPanel>button{justify-self:start;grid-column:1/-1}
+.message{display:block;font-size:12px;overflow-wrap:anywhere}
+@media(max-width:880px),(max-height:640px){
+ #gainPanel{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+ .gainHead{flex:1 0 100%}.gainHead select{display:block}.gainGroup{display:none}
+ .gainGroup.selected{display:flex;flex:1 0 100%;gap:8px}.gainGroup label{min-width:0;flex:1}
+ .gainGroup strong{display:none}
+ .plot>div{display:flex;flex-wrap:wrap;height:auto;min-height:34px;gap:1px 4px}
+ .plot span{width:100%;font-size:11px;margin:0}.plot i{margin:0 5px 0 0}
+ .waveTools{height:auto;min-height:32px;gap:3px;flex-wrap:wrap}.waveTools input{width:55px}
+ .plot canvas{height:clamp(38px,calc((100vh - 260px)/3),165px)}
+}
+@media(max-height:520px){
+ header{padding:3px 10px}.status,.feedback{padding:3px 10px}
+ #waves{gap:6px;padding:3px 8px}.settings{padding-left:6px}
+ #fields{gap:2px;padding:3px 0}.settings button{min-height:26px;padding:2px 7px}
+ #gainPanel{margin-top:4px;padding-top:4px}
+}

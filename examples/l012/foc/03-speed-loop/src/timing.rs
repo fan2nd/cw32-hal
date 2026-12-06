@@ -8,7 +8,8 @@ use core::cell::Cell;
 use cortex_m::interrupt::{self, Mutex};
 use embassy_cw32::{
     adc::adc_irq_result,
-    peripherals::{ADC2, ATIM},
+    peripherals::{ADC2, ATIM, BTIM1},
+    Peri, timer::low_level::{Timer, Prescaler},
     timer::complementary_pwm::irq_moe,
 };
 
@@ -68,12 +69,16 @@ fn SysTick() {
 }
 
 pub struct Timing {
+    _sample_clock: Timer<'static, BTIM1>,
     last_led: u32,
     led: Output<'static>,
 }
 
 impl Timing {
-    pub fn new(led: Output<'static>, hclk: u32) -> Self {
+    pub fn new(led: Output<'static>, hclk: u32, clock: Peri<'static, BTIM1>) -> Self {
+        let mut clock = Timer::new(clock).unwrap();
+        clock.set_period(Prescaler::Div64, 65536).unwrap();
+        clock.start();
         let mut core = cortex_m::Peripherals::take().unwrap();
         let syst = &mut core.SYST;
         syst.set_clock_source(SystClkSource::Core);
@@ -84,7 +89,7 @@ impl Timing {
         SCB::clear_pendst();
         syst.enable_interrupt();
         syst.enable_counter();
-        Self { last_led: 0, led }
+        Self { _sample_clock: clock, last_led: 0, led }
     }
 
     pub fn micros() -> u32 {
@@ -118,4 +123,9 @@ impl Timing {
             self.last_led = now;
         }
     }
+}
+
+/// Unlike SysTick bookkeeping this counter keeps time when ADC preempts SysTick.
+pub(crate) fn sample_clock() -> u16 {
+    embassy_cw32::pac::BTIM1.cnt().read().cnt()
 }

@@ -6,7 +6,7 @@ const scope=(()=>{
   let live=new Array(capacity), end=0, previous=null, lost=0, frozen=null, cursor=null, scheduled=false;
   function reset(){
     live=new Array(capacity);end=0;previous=null;lost=0;frozen=null;cursor=null;
-    get('span').value='2000';get('pan').value='0';schedule();
+    get('span').value='2000';get('pan').value='0';updateControls();schedule();
   }
   function ingest(bytes){
     const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
@@ -28,16 +28,12 @@ const scope=(()=>{
   function schedule(){if(!scheduled){scheduled=true;requestAnimationFrame(()=>{scheduled=false;draw();});}}
   function draw(){
     if(get('waves').hidden)return;
+    updateStatus();
     const n=frozen?Number(get('span').value):capacity;
     const offset=frozen?Number(get('pan').value):0;
     const point=i=>frozen?frozen[offset+i]:at(end-capacity+i);
     const ix=cursor===null?n-1:Math.round(cursor*(n-1));
     const sample=point(ix);
-    get('freeze').textContent=frozen?'继续':'冻结';
-    get('span').hidden=get('pan').hidden=!frozen;
-    get('pan').disabled=n===capacity;
-    get('waveState').textContent=frozen?'已冻结':previous===null?'等待波形':'实时 · 最近 1 s';
-    get('loss').textContent=lost?'缺样 '+lost:'';
     for(const [id,legend,lines] of [['phases','phaseLegend',[0,1,2]],['pwm','pwmLegend',[5,6,7]],['dq','dqLegend',[3,4]]]){
       const canvas=get(id),w=canvas.clientWidth,h=canvas.clientHeight;
       const r=devicePixelRatio||1;
@@ -70,12 +66,41 @@ const scope=(()=>{
     const ms=i=>((offset+i-capacity+1)/2)+' ms';
     get('timeAxis').innerHTML=[0,Math.floor((n-1)/2),n-1].map(i=>'<span>'+ms(i)+'</span>').join('');
   }
-  get('freeze').onclick=()=>{
-    if(frozen){frozen=null;}else{frozen=Array.from({length:capacity},(_,i)=>at(end-capacity+i));get('span').value='2000';get('pan').max=0;get('pan').value=0;}
+  function updateControls(){
+    const button=get('freeze');
+    button.textContent=frozen?'继续':'冻结';
+    button.setAttribute('aria-pressed',String(!!frozen));
+    get('span').hidden=get('pan').hidden=!frozen;
+    get('pan').disabled=!frozen||Number(get('span').value)===capacity;
+    updateStatus();
+  }
+  function updateStatus(){
+    const status=frozen?'已冻结':previous===null?'等待波形':'实时 · 最近 1 s';
+    const loss=lost?'缺样 '+lost:'';
+    if(get('waveState').textContent!==status)get('waveState').textContent=status;
+    if(get('loss').textContent!==loss)get('loss').textContent=loss;
+  }
+  const waves=get('waves');
+  // Handle controls at the scope root, including nodes replaced by the desktop renderer.
+  waves.addEventListener('click',e=>{
+    if(!e.target.closest('#freeze'))return;
+    if(frozen){
+      frozen=null;
+    }else{
+      frozen=Array.from({length:capacity},(_,i)=>at(end-capacity+i));
+      get('span').value='2000';get('pan').max=0;get('pan').value=0;
+    }
+    updateControls();
     schedule();
-  };
-  get('span').onchange=()=>{const n=Number(get('span').value);const pan=get('pan');const center=Number(pan.value)+(capacity-Number(pan.max))/2;pan.max=capacity-n;pan.value=Math.round(Math.max(0,center-n/2));schedule();};
-  get('pan').oninput=schedule;
+  });
+  waves.addEventListener('change',e=>{
+    if(e.target.id!=='span')return;
+    const n=Number(e.target.value),pan=get('pan');
+    const center=Number(pan.value)+(capacity-Number(pan.max))/2;
+    pan.max=capacity-n;pan.value=Math.round(Math.max(0,center-n/2));
+    updateControls();schedule();
+  });
+  waves.addEventListener('input',e=>{if(e.target.id==='pan')schedule();});
   for(const id of ['phases','pwm','dq']){
     get(id).onpointermove=e=>{const rect=e.currentTarget.getBoundingClientRect();cursor=Math.max(0,Math.min(1,(e.clientX-rect.left-40)/(rect.width-42)));schedule();};
     get(id).onpointerleave=()=>{cursor=null;schedule();};

@@ -1,4 +1,5 @@
 //! ADC1 owns both current control and the injection waveform. No SSI data enters this module.
+use crate::foc::RUN_CURRENT_COUNTS;
 use crate::foc::{
     self, Duty, FocController, JD4631, PhaseCurrent, SpeedController,
     control::target_rpm_from_pot,
@@ -203,12 +204,12 @@ pub fn supervise(speed: &mut SpeedController) {
 
 fn update_speed(speed: &mut SpeedController, target: i32) {
     // Limit the PI itself during sensorless handover to avoid integral windup.
-    let limit = (START_IQ_LIMIT.load(Relaxed) + 2).min(200);
+    let limit = (START_IQ_LIMIT.load(Relaxed) + 2).min(RUN_CURRENT_COUNTS);
     START_IQ_LIMIT.store(limit, Relaxed);
     let rpm = RPM.load(Relaxed);
     // Taper reverse torque as the rotor approaches the requested speed. The HFI speed
     // estimate lags the shaft during hard braking on this board.
-    let brake_limit = (((rpm - target).clamp(0, 160) * 200 / 160) as i16).min(limit);
+    let brake_limit = (((rpm - target).clamp(0, 160) * i32::from(RUN_CURRENT_COUNTS) / 160) as i16).min(limit);
     IQ.store(
         speed.update_relative_in_range(target, rpm * 64, 4, -brake_limit, limit, |a, b| a / b),
         Release,

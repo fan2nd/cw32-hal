@@ -9,7 +9,6 @@ pub enum Action {
     Drive([u8; 23]),
     Tune([u16; 7]),
     Release,
-    Stream(bool),
     Close,
 }
 #[derive(Default)]
@@ -186,6 +185,7 @@ fn run(
     w.exchange(state, 4, &[])?;
     w.exchange(state, 1, &[])?;
     w.exchange(state, 9, &[])?;
+    w.exchange(state, 7, &[])?;
     state.lock().unwrap().ready = true;
     let mut heartbeat = Instant::now();
     loop {
@@ -204,7 +204,6 @@ fn run(
                 w.exchange(state, 10, &data)?;
             }
             Ok(Action::Release) => w.exchange(state, 3, &[])?,
-            Ok(Action::Stream(on)) => w.exchange(state, if on { 7 } else { 6 }, &[])?,
             Ok(Action::Close) | Err(mpsc::TryRecvError::Disconnected) => {
                 w.exchange(state, 3, &[])?;
                 w.exchange(state, 6, &[])?;

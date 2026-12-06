@@ -8,6 +8,9 @@
 //! the application supplies calibrated currents and the electrical angle, and
 //! receives three normalized PWM duties.
 
+#[path = "../../common/current_budget.rs"]
+mod current_budget;
+pub use current_budget::RUN_CURRENT_COUNTS;
 pub mod calibration;
 pub mod bemf;
 pub mod control;
@@ -403,6 +406,11 @@ impl FocController {
     }
 
     /// Update d/q gains independently while retaining both integrator states.
+    pub const fn with_q_voltage_limit(mut self, limit: i16) -> Self {
+        self.iq_pi.limit = limit as i32;
+        self
+    }
+
     pub fn set_current_gains(&mut self, gains: [u16; 4]) {
         self.id_pi.kp_gain = gains[0].into();
         self.id_pi.ki_gain = gains[1].into();
@@ -445,6 +453,17 @@ impl FocController {
     }
 
     pub fn update_voltage(&mut self, currents: PhaseCurrent, sin_q15: i16, cos_q15: i16) -> (i32, i32) {
+        let dq = self.update_dq(currents, sin_q15, cos_q15);
+        Self::stationary_voltage(dq, sin_q15, cos_q15)
+    }
+
+    pub fn update_dq(&mut self, currents: PhaseCurrent, sin_q15: i16, cos_q15: i16) -> (i32, i32) {
+        self.update_dq_with_vq(currents, sin_q15, cos_q15, None, self.voltage_limit)
+    }
+
+    /// Regulate Id normally; fixed Vq bypasses and clears the Iq integrator.
+    pub fn update_dq_with_vq(&mut self, currents: PhaseCurrent, sin_q15: i16, cos_q15: i16,
+                             fixed_vq: Option<i16>, q_limit: i16) -> (i32, i32) {
         let ia = i32::from(currents.a);
         let ib = i32::from(currents.b);
         let alpha = ia;
@@ -458,12 +477,24 @@ impl FocController {
         self.measured_iq = iq.clamp(-Q15_ONE, Q15_ONE) as i16;
 
         let vd = self.id_pi.update(i32::from(self.id_reference), id);
-        let vq = self.iq_pi.update(i32::from(self.iq_reference), iq);
+        let vq = match fixed_vq {
+            Some(vq) => {
+                self.iq_pi.reset();
+                i32::from(vq)
+            }
+            None => self.iq_pi.update(i32::from(self.iq_reference), iq),
+        };
         // Bound each PI output before rotating it into the stationary frame.
         let limit = i32::from(self.voltage_limit);
         let vd = vd.clamp(-limit, limit);
-        let vq = vq.clamp(-limit, limit);
+        let vq = vq.clamp(-i32::from(q_limit), i32::from(q_limit));
 
+        (vd, vq)
+    }
+
+    pub fn stationary_voltage((vd, vq): (i32, i32), sin_q15: i16, cos_q15: i16) -> (i32, i32) {
+        let sin = i32::from(sin_q15);
+        let cos = i32::from(cos_q15);
         let v_alpha = q15_mul(vd, cos) - q15_mul(vq, sin);
         let v_beta = q15_mul(vd, sin) + q15_mul(vq, cos);
         (v_alpha, v_beta)
@@ -502,6 +533,22 @@ pub fn svpwm(v_alpha: i32, v_beta: i32) -> Duty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_vq_reaches_full_scale_and_releases_without_integral_torque() {
+        let mut c = FocController::new(JD4631).with_q_voltage_limit(i16::MAX);
+        c.voltage_limit = 27000;
+        c.iq_reference = 3000;
+        let step = |c: &mut FocController, fixed| c.update_dq_with_vq(
+            PhaseCurrent::default(), 0, 32767, fixed, i16::MAX).1;
+        assert_eq!(step(&mut c, None), 32767);
+        for sign in [-1, 1] {
+            let full = sign * i16::MAX;
+            assert_eq!(step(&mut c, Some(full)), i32::from(full));
+        }
+        c.iq_reference = 0;
+        assert_eq!(step(&mut c, None), 0);
+    }
 
     #[test]
     fn five_segment_clamps_one_leg_and_preserves_line_voltages() {

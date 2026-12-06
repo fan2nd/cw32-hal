@@ -28,7 +28,51 @@ pub struct Servo {
     last: u32,
     mode: u8,
     position_lost: bool,
+    zero: ZeroWindow,
 }
+// At 2 kHz allow 64 ms for the released motor to settle, then average
+// 128 distinct ADC scans. Compare displacement to a fixed anchor so slow
+// rotation cannot pass merely because successive encoder deltas are small.
+#[derive(Default)]
+struct ZeroWindow {
+    anchor: u16,
+    ticks: u16,
+    last_scan: u16,
+    sums: [u32; 2],
+}
+
+impl ZeroWindow {
+    fn sample(&mut self, angle: u16, scan: u16, raw: [u16; 2]) -> Option<[u16; 2]> {
+        if self.ticks == 0 || angle_delta(angle, self.anchor).abs() > 3 {
+            *self = Self {
+                anchor: angle,
+                ..Self::default()
+            };
+        }
+        if self.ticks != 0 && self.last_scan == scan {
+            *self = Self::default();
+            return None;
+        }
+        self.last_scan = scan;
+        self.ticks += 1;
+        if self.ticks <= 128 {
+            return None;
+        }
+        for (sum, sample) in self.sums.iter_mut().zip(raw) {
+            *sum += u32::from(sample);
+        }
+        if self.ticks < 256 {
+            return None;
+        }
+        let offsets = self.sums.map(|sum| ((sum + 64) / 128) as u16);
+        *self = Self::default();
+        offsets
+            .iter()
+            .all(|v| (512..=3584).contains(v))
+            .then_some(offsets)
+    }
+}
+
 pub(crate) fn install(
     pwm: Bridge,
     encoder: Encoder<'static>,
@@ -48,6 +92,7 @@ pub(crate) fn install(
         last: Timing::micros(),
         mode: 0,
         position_lost: false,
+        zero: ZeroWindow::default(),
     };
     timing::install(cortex_m::singleton!(: Servo=state).unwrap());
 }
@@ -94,8 +139,6 @@ impl Servo {
                 Some(StopReason::Encoder)
             } else if !bus.is_some_and(|v| (BUS_MIN_MV..=BUS_MAX_MV).contains(&v)) {
                 Some(StopReason::BusVoltage)
-            } else if rpm.unsigned_abs() > 660 {
-                Some(StopReason::Overspeed)
             } else {
                 None
             };
@@ -109,10 +152,10 @@ impl Servo {
                     CURRENT_RESET.store(1, Ordering::Release);
                 }
                 self.mode = c.mode;
-                let error = c.angle - angle;
+                let error = i64::from(c.angle) - i64::from(angle);
                 let velocity = if c.mode == 1 {
-                    (error.saturating_mul(c.pos_gain.into()) / 10)
-                        .clamp(-i32::from(c.max_rpm), c.max_rpm.into())
+                    (error * i64::from(c.pos_gain) / 10)
+                        .clamp(-i64::from(c.max_rpm), c.max_rpm.into()) as i32
                 } else {
                     i32::from(c.rpm)
                 };
@@ -122,7 +165,9 @@ impl Servo {
                         self.speed = self.speed.with_gains(c.speed_kp.into(), c.speed_ki.into());
                         if velocity == 0 {
                             self.speed.reset();
-                            (-self.rpm_x64 * limit / (5 * 64)).clamp(-limit, limit)
+                            (-i64::from(self.rpm_x64) * i64::from(limit) / (5 * 64))
+                                .clamp(-i64::from(limit), i64::from(limit))
+                                as i32
                         } else {
                             i32::from(self.speed.update_relative(
                                 velocity,
@@ -139,7 +184,7 @@ impl Servo {
                 .clamp(-limit, limit);
                 let iq = if c.mode >= 3
                     && rpm.unsigned_abs() >= c.max_rpm as u16
-                    && iq.signum() == i32::from(rpm.signum())
+                    && (rpm == 0 || iq.signum() == i32::from(rpm.signum()))
                 {
                     0
                 } else {
@@ -162,6 +207,29 @@ impl Servo {
             self.mode = 0;
         }
         let moe = self.pwm.get_master_output_enable();
+        if cmd.is_none()
+            && !moe
+            && valid
+            && elapsed < 2 * SPEED_PERIOD_US
+            && CURRENT_FAULT.load(Ordering::Relaxed) == 0
+            && CURRENT_ALIGNMENT_ACTIVE.load(Ordering::Relaxed) == 0
+        {
+            let (scan, raw) = cortex_m::interrupt::free(|_| {
+                (
+                    CURRENT_LOOP_COUNT.load(Ordering::Relaxed),
+                    [
+                        CURRENT_ADC_A.load(Ordering::Relaxed),
+                        CURRENT_ADC_B.load(Ordering::Relaxed),
+                    ],
+                )
+            });
+            if let Some([a, b]) = self.zero.sample(self.previous, scan, raw) {
+                CURRENT_OFFSET_A.store(a, Ordering::Relaxed);
+                CURRENT_OFFSET_B.store(b, Ordering::Relaxed);
+            }
+        } else {
+            self.zero = ZeroWindow::default();
+        }
         link::publish(Feedback {
             angle,
             rpm,

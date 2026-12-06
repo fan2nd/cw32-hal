@@ -88,9 +88,12 @@ impl Drag {
         current.id_pi.integral = vd << 15;
         current.iq_pi.integral = vq << 15;
         let (d, q) = project(tracker.fundamental, angle);
-        // Keep the initial reference inside the 200-count current circle.
-        let sum = (d.abs() + q.abs()).max(200);
-        self.initial_dq = ((d * 200 / sum) as i16, (q * 200 / sum) as i16);
+        let radius = i32::from(crate::RUN_CURRENT_COUNTS);
+        let magnitude = (d * d + q * q).isqrt();
+        let scale = if magnitude < radius { radius } else {
+            magnitude + i32::from(magnitude * magnitude < d * d + q * q)
+        };
+        self.initial_dq = ((d * radius / scale) as i16, (q * radius / scale) as i16);
         self.remaining = 2048;
     }
 
@@ -101,7 +104,7 @@ impl Drag {
         let w = i32::from(self.remaining);
         self.remaining -= 1;
         let mix =
-            |a: i16, b: i16| (i32::from(b) + ((i32::from(a) - i32::from(b)) * w >> 11)) as i16;
+            |a: i16, b: i16| ((i32::from(b) * (2048 - w) + i32::from(a) * w) / 2048) as i16;
         (mix(self.initial_dq.0, d), mix(self.initial_dq.1, q))
     }
 

@@ -228,13 +228,13 @@ fn main() -> ! {
         calibration.direction,
         calibration.mechanical_zero
     );
-    let Ok(angle) = encoder.read_board_angle() else {
+    let Ok(angle) = encoder.read_initial_angle() else {
         defmt::error!("SSI transfer failed");
         halt();
     };
     CURRENT_ELECTRICAL_ANGLE.store(u32::from(calibration.angle(angle)), Ordering::Relaxed);
     CURRENT_RESET.store(1, Ordering::Release);
-    defmt::info!("encoder reversal: automatic +600/-600 rpm, 200-count torque limit");
+    defmt::info!("encoder reversal: automatic +600/-600 rpm, {}-count torque limit", crate::config::IQ_LIMIT_COUNTS);
     let analog = Analog {
         _adc1: adc1,
         _adc2,

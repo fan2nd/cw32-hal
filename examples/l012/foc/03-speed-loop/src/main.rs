@@ -11,6 +11,7 @@ pub mod current_loop;
 pub mod global;
 #[path = "../../common/hardware.rs"]
 pub mod hardware;
+mod prediction;
 pub mod param;
 #[path = "../../common/mt6701.rs"]
 pub mod sensor;
@@ -77,8 +78,8 @@ fn main() -> ! {
     // The reference board LED is active-low on PC13, matching LEDON/LEDOFF
     // in the C project: waiting blinks, alignment is solid, and run heartbeats.
     let led = Output::new(board.status.led, Level::High, Speed::Default);
-    let mut timing = Timing::new(led, hal::rcc::clocks().hclk.0);
-    defmt::info!("FOC boot: PWM={=u32}Hz", PWM_HZ);
+    let mut timing = Timing::new(led, hal::rcc::clocks().hclk.0, board.speed_clock.timer);
+    defmt::info!("FOC boot: PWM={=u32}Hz speed={=u32}Hz", PWM_HZ, SPEED_LOOP_HZ);
     let mut adc_config = AdcConfig::default();
     adc_config.vdda_mv = 5_000;
     adc_config.frequency = Hertz(24_000_000);
@@ -142,7 +143,7 @@ fn main() -> ! {
         Hertz(PWM_HZ * 2),
         CountingMode::EdgeAlignedUp,
         PwmConfig {
-            dead_time_ns: 2_000,
+            dead_time_ns: 0,
         },
     )
     .unwrap();
@@ -225,11 +226,10 @@ fn main() -> ! {
         calibration.direction,
         calibration.mechanical_zero
     );
-    let Ok(angle) = encoder.read_board_angle() else {
+    let Ok(angle) = encoder.read_initial_angle() else {
         defmt::error!("SSI transfer failed");
         halt();
     };
-    CURRENT_ELECTRICAL_ANGLE.store(u32::from(calibration.angle(angle)), Ordering::Relaxed);
     CURRENT_RESET.store(1, Ordering::Release);
     defmt::info!("state=wait-zero: move potentiometer to zero, then raise it to enable");
     let analog = Analog {

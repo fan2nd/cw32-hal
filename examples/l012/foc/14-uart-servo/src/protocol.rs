@@ -1,4 +1,7 @@
 //! Little endian frames. Angles are in tenths of mechanical degrees.
+#[path = "../../common/current_budget.rs"]
+mod current_budget;
+use current_budget::RUN_CURRENT_COUNTS;
 pub const FRAME: usize = 32;
 pub const HEARTBEAT: u8 = 1;
 pub const APPLY: u8 = 2;
@@ -29,7 +32,7 @@ impl Command {
         kp: 0,
         kd: 0,
         max_rpm: 600,
-        max_iq: 200,
+        max_iq: RUN_CURRENT_COUNTS,
         pos_gain: 4,
         speed_kp: 125,
         speed_ki: 6,
@@ -67,17 +70,11 @@ impl Command {
             speed_ki: word(21),
         };
         ((1..=4).contains(&c.mode)
-            && (-3600000..=3600000).contains(&c.angle)
-            && (1..=600).contains(&c.max_rpm)
-            && (1..=200).contains(&c.max_iq)
+            && c.max_rpm >= 0
+            && (0..=RUN_CURRENT_COUNTS).contains(&c.max_iq)
             && c.rpm.unsigned_abs() <= c.max_rpm as u16
-            && c.iq.unsigned_abs() <= c.max_iq as u16
-            && (0..=1000).contains(&c.kp)
-            && (0..=1000).contains(&c.kd)
-            && (1..=64).contains(&c.pos_gain)
-            && (0..=512).contains(&c.speed_kp)
-            && (0..=128).contains(&c.speed_ki))
-        .then_some(c)
+            && c.iq.unsigned_abs() <= c.max_iq as u16)
+            .then_some(c)
     }
 }
 const CRC_TABLE: [u16; 256] = {
@@ -105,8 +102,8 @@ pub fn crc(bytes: &[u8]) -> u16 {
     })
 }
 // Gains on the wire are hundredths of Iq/degree and Iq/rpm.
-pub fn mit_iq(c: Command, error_deci_deg: i32, rpm_x64: i32) -> i32 {
-    let spring = i64::from(error_deci_deg) * i64::from(c.kp) * 64;
+pub fn mit_iq(c: Command, error_deci_deg: i64, rpm_x64: i32) -> i32 {
+    let spring = error_deci_deg * i64::from(c.kp) * 64;
     let damping = i64::from(i32::from(c.rpm) * 64 - rpm_x64) * i64::from(c.kd) * 10;
     ((spring + damping) / 64000 + i64::from(c.iq)).clamp(-i64::from(c.max_iq), i64::from(c.max_iq))
         as i32
@@ -184,10 +181,25 @@ mod tests {
         assert!(!s.accept(APPLY, Some(Command::DEFAULT), t.wrapping_add(250011), true));
     }
     #[test]
+    fn command_current_budget_is_enforced_on_the_wire() {
+        let mut frame = [0; 23];
+        let mut command = Command { mode: 3, iq: -410, ..Command::DEFAULT };
+        command.encode(&mut frame);
+        assert_eq!(Command::decode(&frame), Some(command));
+        command.max_iq = 411;
+        command.encode(&mut frame);
+        assert_eq!(Command::decode(&frame), None);
+        command.max_iq = 409;
+        command.encode(&mut frame);
+        assert_eq!(Command::decode(&frame), None);
+    }
+
+    #[test]
     fn mit_multiturn_direction_feedforward_and_limit() {
         let c = Command {
             mode: 4,
             kp: 50,
+            max_iq: 200,
             kd: 20,
             iq: 10,
             rpm: -50,
@@ -199,7 +211,7 @@ mod tests {
         let mut b = [0; 23];
         c.encode(&mut b);
         assert_eq!(Command::decode(&b), Some(c));
-        b[15..17].copy_from_slice(&201i16.to_le_bytes());
+        b[13..15].copy_from_slice(&49i16.to_le_bytes());
         assert_eq!(Command::decode(&b), None);
         assert_eq!(crc(b"123456789"), 0x29b1);
     }

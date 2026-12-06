@@ -37,9 +37,15 @@ use embassy_cw32::{
 };
 
 const RATE: u32 = 16_000;
-const FIELD_CURRENT_COUNTS: i16 = 200;
+mod control;
+use cw32_l012_foc_algorithms::{RUN_CURRENT_COUNTS, weakening::FieldWeakening};
+mod current;
+mod harmonics;
+mod measured;
+use control::{Pll, SpeedPi, TURN, delta};
+use harmonics::{Harmonics, STAGES, Stage};
 const DEAD_TIME_NS: u32 = 2000;
-const ALIGN_MS: u32 = 500;
+
 static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
 defmt::timestamp!("{=u32}", 0u32);
 
@@ -148,16 +154,6 @@ fn main() -> ! {
     pwm.set_master_output_enable(false);
     BRIDGE_READY.store(true, Ordering::Release);
     let period = pwm.get_max_duty();
-    // Center alignment gives two timer slopes per PWM period. One lost
-    // high-side interval per period corresponds to half this many CCR ticks.
-    let counter_hz = u64::from(period) * u64::from(pwm.get_frequency().0);
-    let compensation_ticks =
-        ((counter_hz * u64::from(DEAD_TIME_NS) + 1_000_000_000) / 2_000_000_000) as i32;
-    defmt::info!(
-        "deadtime A/B: ccr_trim={} period={} zero_band_counts=16",
-        compensation_ticks,
-        period
-    );
     irq_center::<ATIM>();
     for ch in [Channel::Ch1, Channel::Ch2, Channel::Ch3] {
         pwm.set_duty_cycle(ch, period / 2);
@@ -180,115 +176,255 @@ fn main() -> ! {
         defmt::error!("invalid offsets");
         stop();
     }
-    defmt::info!(
-        "1 rpm forward/reverse: pairs={} direction={}",
-        cal.pole_pairs,
-        cal.direction
-    );
-    let cycles_per_ms = hal::rcc::clocks().hclk.0 / 1000;
+    let hz = hal::rcc::clocks().hclk.0;
+    let cycles_per_us = hz / 1_000_000;
+    let first = encoder.read_initial_angle().unwrap();
+    current::install((za, zb), period, cal.angle(first));
+    // Verify the current loop is serviced at carrier rate before connecting the bridge.
+    let count = current::UPDATES.load(Ordering::Relaxed);
+    let start = SYST::get_current();
+    while start.wrapping_sub(SYST::get_current()) & 0xff_ffff < hz / 100 {}
+    let updates = current::UPDATES.load(Ordering::Relaxed).wrapping_sub(count);
+    defmt::info!("current loop: updates per 10 ms={}", updates);
+    if !(152..=168).contains(&updates) {
+        stop();
+    }
+    let mut pll = Pll::new(first);
+    let mut last = first;
+    let mut position = 0i32;
     let mut previous = SYST::get_current();
-    let mut cycles = 0;
-    let mut motion_ms = 0u32;
-    let mut running = false;
-    let mut align_ms = 0;
-    let mut angle = 0u16;
-    let mut fraction = 0;
-    let mut controller = FocController::new(JD4631);
-    let mut field_trig = sin_cos_q15_lut(0);
-    let mut report_ms = 0;
-    let mut samples = [0u16; 20];
-    let mut sample_count = 0;
-    loop {
-        let Some((a, b)) = sample(timeout) else {
-            irq_moe::<ATIM>(false);
-            defmt::error!("ADC timeout");
-            stop();
+    const KP: i32 = 8;
+    const KI: i32 = 900;
+    const ID: i16 = -80;
+    const KI_STEPS: [i32; 9] = [360, 450, 540, 720, 900, 1080, 1260, 1440, 1800];
+    const ID_STEPS: [i16; 9] = [0, -40, -80, -120, -160, -200, -240, -280, -320];
+    const LEVELS: usize = RUN_CURRENT_COUNTS as usize + 1;
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    enum Test {
+        Harmonics,
+        IdSweep,
+        KiSweep,
+        Continuous,
+    }
+    const TEST: Test = Test::Continuous;
+    const CONTINUOUS: bool = matches!(TEST, Test::Continuous);
+    const RPM: i32 = if CONTINUOUS { 1 } else { 5 };
+    const GROUPS: usize = match TEST {
+        Test::Harmonics => STAGES.len(),
+        Test::IdSweep => ID_STEPS.len(),
+        Test::KiSweep => KI_STEPS.len(),
+        Test::Continuous => 1,
+    };
+    let mut model = Harmonics::default();
+    let mut results = [measured::ResultRow::default(); GROUPS * 2];
+    let mut block = [0u32; 32];
+    let mut id = 0i16;
+    match TEST {
+        Test::Harmonics => defmt::info!(
+            "learn/base/iq/id kp={} ki={} id_ref={} rpm={}",
+            KP,
+            KI,
+            ID,
+            RPM
+        ),
+        Test::IdSweep => defmt::info!("Id sweep groups={} kp={} ki={} rpm={}", GROUPS, KP, KI, RPM),
+        Test::KiSweep => defmt::info!("PI sweep groups={} id_ref={} rpm={}", GROUPS, ID, RPM),
+        Test::Continuous => defmt::info!("continuous id_ref={} rpm={}", ID, RPM),
+    }
+    for group in 0..GROUPS {
+        let stage = if matches!(TEST, Test::Harmonics) {
+            STAGES[group]
+        } else {
+            Stage::Baseline
         };
-        let now = SYST::get_current();
-        cycles += previous.wrapping_sub(now) & 0xff_ffff;
-        previous = now;
-        let ia = za - a;
-        let ib = zb - b;
-        if ia.abs().max(ib.abs()).max((ia + ib).abs()) >= 2000 {
-            irq_moe::<ATIM>(false);
-            defmt::error!("overcurrent ia={} ib={}", ia, ib);
-            stop();
-        }
-        if cycles >= cycles_per_ms {
-            cycles -= cycles_per_ms;
-            let bus_mv = u32::from(adc_irq_result::<ADC2>(0).unwrap()) * 55_000 / 4095;
-            if !(8000..=16000).contains(&bus_mv) {
-                irq_moe::<ATIM>(false);
-                defmt::error!("bus fault mv={}", bus_mv);
-                stop();
-            }
-            controller.id_reference = if align_ms < ALIGN_MS {
-                align_ms += 1;
-                (i32::from(FIELD_CURRENT_COUNTS) * align_ms as i32 / ALIGN_MS as i32) as i16
-            } else {
-                if motion_ms == 240_000 {
+        let (target_id, ki) = match TEST {
+            Test::IdSweep => (ID_STEPS[group], KI),
+            Test::KiSweep => (ID, KI_STEPS[group]),
+            Test::Continuous | Test::Harmonics => (ID, KI),
+        };
+        for (index, dir) in [1, -1].into_iter().enumerate() {
+            let mut pi = SpeedPi::new(KP, ki);
+            let mut started = false;
+            let mut moving_us = 0;
+            let mut extreme = position;
+            let mut last_progress = position;
+            let mut quiet_us = 0u32;
+
+            let mut elapsed = 0u32;
+            let mut lap_origin = None;
+            let mut used = 0;
+            let mut measurement = measured::Measure::new(position);
+            let mut previous_iq = 0;
+
+            let mut tick_budget = 0;
+            defmt::info!("leg group={} dir={} kp={} ki={}", group, dir, KP, ki);
+            loop {
+                let now = SYST::get_current();
+                let cycles = previous.wrapping_sub(now) & 0xff_ffff;
+                if cycles < hz / 1000 - tick_budget {
+                    continue;
+                }
+                tick_budget = (tick_budget + cycles - hz / 1000).min(hz / 1000 - 1);
+                previous = now;
+                let dt = cycles / cycles_per_us;
+                if !(500..=1500).contains(&dt) {
                     irq_moe::<ATIM>(false);
-                    defmt::info!("test complete: bridge off");
+                    defmt::error!("speed loop interval us={}", dt);
                     stop();
                 }
-                motion_ms += 1;
-                // One mechanical turn per 60,000 ms. Carry the fractional electrical counts.
-                fraction += cal.pole_pairs * 65536;
-                let sign = if motion_ms <= 60_000 || (120_001..=180_000).contains(&motion_ms) {
-                    cal.direction
-                } else {
-                    -cal.direction
+                let Ok(raw) = encoder.read_board_angle() else {
+                    irq_moe::<ATIM>(false);
+                    defmt::error!("encoder transfer failed");
+                    stop();
                 };
-                angle = angle.wrapping_add((sign * (fraction / 60000)) as u16);
-                fraction %= 60000;
-                FIELD_CURRENT_COUNTS
-            };
-            field_trig = sin_cos_q15_lut(angle);
-            if motion_ms > 0 {
-                report_ms += 1;
+                let bus = u32::from(adc_irq_result::<ADC2>(0).unwrap()) * 55000 / 4095;
+                if !(8000..=16000).contains(&bus) {
+                    irq_moe::<ATIM>(false);
+                    defmt::error!("bus fault mV={}", bus);
+                    stop();
+                }
+                elapsed = elapsed.saturating_add(dt);
+                position += delta(raw, last);
+                last = raw;
+                pll.observe(raw, dt as i32);
+                // Track fresh forward progress, immune to one-count chatter at rest.
+                let advanced = (position - extreme) * dir;
+                if advanced < 0 && !started {
+                    extreme = position;
+                }
+                if advanced >= 8 && !started && pll.velocity * dir > 0 {
+                    started = true;
+                    moving_us = elapsed;
+                    defmt::info!("start us={} iq={}", elapsed, previous_iq);
+                }
+                if (position - last_progress) * dir >= 3 {
+                    last_progress = position;
+                    quiet_us = 0;
+                } else {
+                    quiet_us += dt;
+                }
+                if quiet_us > 5_000_000 || (!CONTINUOUS && elapsed > 200_000_000) {
+                    irq_moe::<ATIM>(false);
+                    defmt::error!(
+                        "motion timeout group={} dir={} iq={} pos={}",
+                        group,
+                        dir,
+                        previous_iq,
+                        position
+                    );
+                    stop();
+                }
+                id += (target_id - id).signum();
+                let (d_ff, q_ff) = match stage {
+                    Stage::Id => (model.correction(raw), 0),
+                    Stage::Iq => (0, model.correction(raw)),
+                    _ => (0, 0),
+                };
+                let radius = i32::from(RUN_CURRENT_COUNTS);
+                let d_ref = (i32::from(id) + d_ff).clamp(-radius, radius) as i16;
+                let limit = FieldWeakening::iq_budget::<RUN_CURRENT_COUNTS, LEVELS>(d_ref);
+                let iq = pi.update(dir * RPM, pll.velocity, dt as i32, i32::from(limit), q_ff);
+                let currents = current::command(cal.angle(raw), d_ref, cal.electrical_iq(iq));
+                irq_moe::<ATIM>(true);
+                if CONTINUOUS {
+                    measurement.sample(dt, position, currents);
+                    previous_iq = iq;
+                    let row = measurement.result();
+                    if row.samples == 1000 {
+                        let rpm_milli = i64::from(row.travel) * 60_000_000_000
+                            / (i64::from(TURN) * i64::from(row.duration));
+                        defmt::info!(
+                            "load mrpm={} id={} iq={} pause_us={} bus_mv={}",
+                            rpm_milli as i32,
+                            row.id_sum / 1000,
+                            row.iq_sum / 1000,
+                            row.pause,
+                            bus
+                        );
+                        // Rebase only the measurement window. Keep PI, PLL and stall detection live.
+                        last_progress -= position;
+                        if !started {
+                            extreme -= position;
+                        }
+                        position = 0;
+                        measurement = measured::Measure::new(0);
+                    }
+                    continue;
+                }
+                if started
+                    && elapsed - moving_us >= 1_000_000
+                    && lap_origin.is_none()
+                    && id == target_id
+                {
+                    measurement = measured::Measure::new(position);
+                    lap_origin = Some(position);
+                    defmt::info!(
+                        "lap group={} dir={} lap=0 angle={} id_ref={}",
+                        group,
+                        dir,
+                        raw,
+                        id
+                    );
+                } else if let Some(origin) = lap_origin {
+                    let progress = (position - origin) * dir;
+                    if stage == Stage::Learn {
+                        model.observe(raw, progress, dir, iq);
+                    }
+                    block[used] = (dt << 16) | u32::from(raw);
+                    used += 1;
+                    measurement.sample(dt, position, currents);
+                    if used == block.len() || progress >= TURN {
+                        defmt::info!("raw={=?}", &block[..used]);
+                        used = 0;
+                    }
+                    if progress >= TURN {
+                        let row = measurement.result();
+                        results[group * 2 + index] = row;
+                        if stage == Stage::Learn {
+                            defmt::info!(
+                                "learn dir={} cumulative_q8={=?}",
+                                dir,
+                                model.coefficients_q8
+                            );
+                        }
+                        defmt::info!(
+                            "lap done samples={} id_ref={} dir={} us={} pause_us={} id_sum={} iq_sum={}",
+                            row.samples,
+                            id,
+                            dir,
+                            row.duration,
+                            row.pause,
+                            row.id_sum,
+                            row.iq_sum
+                        );
+                        break;
+                    }
+                }
+                previous_iq = iq;
             }
-            if !running {
-                running = true;
-                defmt::info!(
-                    "run: 1 mechanical rpm id_ref={} iq_ref=0",
-                    FIELD_CURRENT_COUNTS
-                );
-            }
         }
-        if !running {
-            continue;
+    }
+    irq_moe::<ATIM>(false);
+    cortex_m::asm::delay(hz / 20);
+    defmt::info!("test complete: bridge off");
+    loop {
+        for (i, row) in results.iter().enumerate() {
+            defmt::info!(
+                "result row={} samples={} us={} travel={} pause_us={} windows={} sum_q10={} sum_sq_q20={} id_sum={} iq_sum={}",
+                i as u16,
+                row.samples,
+                row.duration,
+                row.travel,
+                row.pause,
+                row.windows,
+                row.speed_sum,
+                row.speed_square_sum,
+                row.id_sum,
+                row.iq_sum
+            );
+            cortex_m::asm::delay(hz / 100);
         }
-        let duty = controller.update(
-            PhaseCurrent {
-                a: ia as i16,
-                b: ib as i16,
-            },
-            field_trig.0,
-            field_trig.1,
-        );
-        for (ch, d, current) in [
-            (Channel::Ch1, duty.a, ia),
-            (Channel::Ch2, duty.b, ib),
-            (Channel::Ch3, duty.c, -ia - ib),
-        ] {
-            let nominal = ((u32::from(d) * period) >> 15) as i32;
-            let trim = if motion_ms > 120_000 {
-                compensation_ticks * current.clamp(-16, 16) / 16
-            } else {
-                0
-            };
-            pwm.set_duty_cycle(ch, (nominal + trim).clamp(1, period as i32 - 1) as u32);
-        }
-        irq_moe::<ATIM>(true);
-        if report_ms == 10 {
-            report_ms = 0;
-            // 0xffff marks a failed read; every slot retains its original time.
-            samples[sample_count] = encoder.read_board_angle().unwrap_or(u16::MAX);
-            sample_count += 1;
-            if sample_count == samples.len() {
-                defmt::info!("end_ms={} mech={=?}", motion_ms, &samples);
-                sample_count = 0;
-            }
-        }
+        cortex_m::asm::delay(hz * 2);
     }
 }
